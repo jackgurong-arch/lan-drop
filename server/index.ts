@@ -3,7 +3,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import express, { type Request, type Response } from "express";
-import { attachSignalingServer, getRelayLimits } from "./ws-signaling";
+import { attachSignalingServer, getRelayLimits } from "./ws-signaling.js";
 
 function resolveClientDistDir(): string {
   const candidates = [
