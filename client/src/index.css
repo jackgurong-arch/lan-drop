@@ -80,6 +80,10 @@ body {
   align-items: start;
 }
 
+.main-grid > * {
+  min-width: 0;
+}
+
 @media (max-width: 840px) {
   .main-grid {
     grid-template-columns: 1fr;
@@ -92,6 +96,7 @@ body {
   border-radius: var(--radius);
   padding: 20px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+  min-width: 0;
 }
 
 .card-title {
@@ -185,7 +190,13 @@ body {
   margin-bottom: 12px;
 }
 
+.room-code-row .btn {
+  flex-shrink: 0;
+}
+
 .room-code-input {
+  min-width: 0;
+  flex: 1;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 1.15rem;
   font-weight: 700;
@@ -201,14 +212,54 @@ body {
   gap: 10px;
   padding: 16px;
   background: #ffffff;
+  color: #334155;
+  color-scheme: light;
+  border: 1px solid #e2e8f0;
   border-radius: 12px;
   margin: 14px 0;
+  width: 100%;
+}
+
+.qr-box {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #ffffff;
+  padding: 4px;
+  border-radius: 8px;
+  line-height: 0;
 }
 
 .qr-caption {
   color: #334155;
   font-size: 0.78rem;
   font-weight: 600;
+  text-align: center;
+}
+
+@media (max-width: 480px) {
+  .app-container {
+    padding: 14px 12px 32px;
+  }
+
+  .app-header {
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+
+  .card {
+    padding: 14px;
+  }
+
+  .room-code-input {
+    font-size: 1rem;
+    letter-spacing: 0.1em;
+  }
+
+  .qr-wrapper {
+    padding: 12px;
+    margin: 12px 0;
+  }
 }
 
 .peer-list {

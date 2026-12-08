@@ -116,8 +116,24 @@ export const RoomPanel: React.FC<RoomPanelProps> = ({
         </div>
       </form>
 
-      <div className="qr-wrapper">
-        <QRCodeSVG value={shareUrl} size={148} level="M" />
+      <div className="qr-wrapper" aria-label={`房间 ${roomId} 二维码`}>
+        <div className="qr-box">
+          <QRCodeSVG
+            value={shareUrl}
+            size={160}
+            level="M"
+            marginSize={3}
+            bgColor="#ffffff"
+            fgColor="#000000"
+            style={{
+              display: 'block',
+              width: '160px',
+              height: '160px',
+              maxWidth: '100%',
+              flexShrink: 0,
+            }}
+          />
+        </div>
         <span className="qr-caption">手机/另一台电脑扫码或打开链接加入 {roomId}</span>
       </div>
 

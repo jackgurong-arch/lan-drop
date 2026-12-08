@@ -24,8 +24,11 @@ export function createAppServer(): { app: express.Express; server: http.Server }
   const app = express();
   app.disable("x-powered-by");
 
+  const server = http.createServer(app);
+  const { getStats } = attachSignalingServer(server);
+
   app.get("/api/health", (_req: Request, res: Response) => {
-    res.json({ ok: true });
+    res.json({ ok: true, ws: getStats() });
   });
 
   app.get("/api/config", (_req: Request, res: Response) => {
@@ -53,9 +56,6 @@ export function createAppServer(): { app: express.Express; server: http.Server }
       .type("text/plain")
       .send("Frontend build not found. Run `npm run build:client` first.");
   });
-
-  const server = http.createServer(app);
-  attachSignalingServer(server);
 
   return { app, server };
 }

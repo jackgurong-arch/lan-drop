@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import type { Server as HttpServer } from "node:http";
+import type { IncomingMessage as HttpIncomingMessage, Server as HttpServer } from "node:http";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 
 export interface PeerInfo {
@@ -7,10 +7,41 @@ export interface PeerInfo {
   peerName: string;
 }
 
+export interface SignalingLimits {
+  maxRelayFileMb: number;
+  maxRelayFileBytes: number;
+  maxWsConnections: number;
+  maxWsPerIp: number;
+  maxRoomPeers: number;
+  maxWsPayloadMb: number;
+  maxWsPayloadBytes: number;
+}
+
+export interface SignalingStats {
+  connections: number;
+  rooms: number;
+  activeRelayTransfers: number;
+  limits: {
+    maxRelayFileMb: number;
+    maxWsConnections: number;
+    maxWsPerIp: number;
+    maxRoomPeers: number;
+    maxWsPayloadMb: number;
+  };
+}
+
 interface PeerClient extends PeerInfo {
   ws: WebSocket;
+  ip: string;
   roomId: string | null;
   isAlive: boolean;
+  cleanedUp: boolean;
+}
+
+interface RelayTransferState {
+  senderId: string;
+  targetId: string;
+  receivedBytes: number;
 }
 
 interface IncomingMessage {
@@ -19,6 +50,9 @@ interface IncomingMessage {
   peerName?: unknown;
   toPeerId?: unknown;
   to?: unknown;
+  transferId?: unknown;
+  size?: unknown;
+  data?: unknown;
   [key: string]: unknown;
 }
 
@@ -38,27 +72,51 @@ const FORWARDED_TYPES = new Set([
 ]);
 
 const HEARTBEAT_INTERVAL_MS = 30_000;
-const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
-const DEFAULT_MAX_RELAY_FILE_BYTES = 100 * 1024 * 1024; // 100 MB
-const DEFAULT_MAX_CONCURRENT_RELAYS = 3;
 
-export function getRelayLimits(): {
-  maxRelayFileBytes: number;
-  maxConcurrentRelays: number;
-} {
-  const rawMaxBytes = Number(process.env.MAX_RELAY_FILE_BYTES);
-  const maxRelayFileBytes =
-    Number.isFinite(rawMaxBytes) && rawMaxBytes >= 0
-      ? rawMaxBytes
-      : DEFAULT_MAX_RELAY_FILE_BYTES;
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
+}
 
-  const rawMaxConcurrent = Number(process.env.MAX_CONCURRENT_RELAYS);
-  const maxConcurrentRelays =
-    Number.isFinite(rawMaxConcurrent) && rawMaxConcurrent >= 1
-      ? Math.floor(rawMaxConcurrent)
-      : DEFAULT_MAX_CONCURRENT_RELAYS;
+export function getSignalingLimits(): SignalingLimits {
+  const maxRelayFileMb = parsePositiveInt(process.env.MAX_RELAY_FILE_MB, 50);
+  const maxWsConnections = parsePositiveInt(process.env.MAX_WS_CONNECTIONS, 100);
+  const maxWsPerIp = parsePositiveInt(process.env.MAX_WS_PER_IP, 10);
+  const maxRoomPeers = parsePositiveInt(process.env.MAX_ROOM_PEERS, 20);
+  const maxWsPayloadMb = parsePositiveInt(process.env.MAX_WS_PAYLOAD_MB, 4);
 
-  return { maxRelayFileBytes, maxConcurrentRelays };
+  return {
+    maxRelayFileMb,
+    maxRelayFileBytes: maxRelayFileMb * 1024 * 1024,
+    maxWsConnections,
+    maxWsPerIp,
+    maxRoomPeers,
+    maxWsPayloadMb,
+    maxWsPayloadBytes: maxWsPayloadMb * 1024 * 1024,
+  };
+}
+
+export function getRelayLimits() {
+  const limits = getSignalingLimits();
+  return {
+    maxRelayFileMb: limits.maxRelayFileMb,
+    maxRelayFileBytes: limits.maxRelayFileBytes,
+    maxWsConnections: limits.maxWsConnections,
+    maxWsPerIp: limits.maxWsPerIp,
+    maxRoomPeers: limits.maxRoomPeers,
+    maxWsPayloadMb: limits.maxWsPayloadMb,
+  };
+}
+
+function getClientIp(req: HttpIncomingMessage): string {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded.trim().length > 0) {
+    return forwarded.split(",")[0].trim();
+  }
+  if (Array.isArray(forwarded) && forwarded.length > 0) {
+    return forwarded[0].split(",")[0].trim();
+  }
+  return req.socket.remoteAddress || "unknown";
 }
 
 function generatePeerId(): string {
@@ -90,41 +148,74 @@ function rawDataToBuffer(data: RawData): Buffer {
   return Buffer.from(data);
 }
 
-export function attachSignalingServer(server: HttpServer): WebSocketServer {
+function extractTransferId(msg: IncomingMessage): string | null {
+  if (typeof msg.transferId === "string" && msg.transferId.length > 0) {
+    return msg.transferId;
+  }
+  if (msg.data && typeof msg.data === "object" && !Array.isArray(msg.data)) {
+    const nested = (msg.data as Record<string, unknown>).transferId;
+    if (typeof nested === "string" && nested.length > 0) {
+      return nested;
+    }
+  }
+  return null;
+}
+
+function extractDeclaredSize(msg: IncomingMessage): number | null {
+  if (typeof msg.size === "number" && Number.isFinite(msg.size)) {
+    return msg.size;
+  }
+  if (msg.data && typeof msg.data === "object" && !Array.isArray(msg.data)) {
+    const nested = (msg.data as Record<string, unknown>).size;
+    if (typeof nested === "number" && Number.isFinite(nested)) {
+      return nested;
+    }
+  }
+  return null;
+}
+
+function estimateChunkBytes(msg: IncomingMessage, rawTextLength: number): number {
+  if (typeof msg.data === "string") {
+    return Buffer.byteLength(msg.data, "base64");
+  }
+  if (msg.data && typeof msg.data === "object" && !Array.isArray(msg.data)) {
+    const nested = (msg.data as Record<string, unknown>).chunk;
+    if (typeof nested === "string") {
+      return Buffer.byteLength(nested, "base64");
+    }
+  }
+  return rawTextLength;
+}
+
+export function attachSignalingServer(server: HttpServer): {
+  wss: WebSocketServer;
+  getStats: () => SignalingStats;
+} {
+  const limits = getSignalingLimits();
+
   const wss = new WebSocketServer({
     server,
     path: "/ws",
-    maxPayload: MAX_WS_PAYLOAD_BYTES,
+    maxPayload: limits.maxWsPayloadBytes,
   });
 
   // roomId -> (peerId -> PeerClient)
   const rooms = new Map<string, Map<string, PeerClient>>();
   const clients = new Map<WebSocket, PeerClient>();
-  // transferId -> { senderPeerId, targetPeerId, forwardedBytes }
-  const activeRelays = new Map<
-    string,
-    { senderPeerId: string; targetPeerId: string; forwardedBytes: number }
-  >();
-  const { maxRelayFileBytes, maxConcurrentRelays } = getRelayLimits();
+  const ipConnectionCounts = new Map<string, number>();
+  // `${senderPeerId}:${transferId}` -> RelayTransferState
+  const activeTransfers = new Map<string, RelayTransferState>();
 
-  function cleanupPeerRelays(peerId: string): void {
-    for (const [transferId, relay] of activeRelays.entries()) {
-      if (relay.senderPeerId === peerId || relay.targetPeerId === peerId) {
-        activeRelays.delete(transferId);
+  function clearTransfersForPeer(peerId: string): void {
+    for (const [key, state] of activeTransfers.entries()) {
+      if (state.senderId === peerId || state.targetId === peerId) {
+        activeTransfers.delete(key);
       }
     }
   }
 
-  function countSenderRelays(peerId: string): number {
-    let count = 0;
-    for (const relay of activeRelays.values()) {
-      if (relay.senderPeerId === peerId) count++;
-    }
-    return count;
-  }
-
   function leaveCurrentRoom(client: PeerClient): void {
-    cleanupPeerRelays(client.peerId);
+    clearTransfersForPeer(client.peerId);
     const roomId = client.roomId;
     if (!roomId) return;
 
@@ -146,6 +237,21 @@ export function attachSignalingServer(server: HttpServer): WebSocketServer {
     }
   }
 
+  function cleanupClient(client: PeerClient): void {
+    if (client.cleanedUp) return;
+    client.cleanedUp = true;
+    clients.delete(client.ws);
+
+    const prevCount = ipConnectionCounts.get(client.ip) ?? 0;
+    if (prevCount <= 1) {
+      ipConnectionCounts.delete(client.ip);
+    } else {
+      ipConnectionCounts.set(client.ip, prevCount - 1);
+    }
+
+    leaveCurrentRoom(client);
+  }
+
   function handleJoin(client: PeerClient, msg: IncomingMessage): void {
     const roomId = normalizeRoomId(msg.roomId);
     if (!roomId) {
@@ -160,10 +266,18 @@ export function attachSignalingServer(server: HttpServer): WebSocketServer {
       leaveCurrentRoom(client);
     }
 
+    let room = rooms.get(roomId);
+    if (room && !room.has(client.peerId) && room.size >= limits.maxRoomPeers) {
+      sendJson(client.ws, {
+        type: "error",
+        message: `Room ${roomId} is full (max ${limits.maxRoomPeers} peers).`,
+      });
+      return;
+    }
+
     client.peerName = normalizePeerName(msg.peerName, client.peerId);
     client.roomId = roomId;
 
-    let room = rooms.get(roomId);
     if (!room) {
       room = new Map();
       rooms.set(roomId, room);
@@ -205,6 +319,58 @@ export function attachSignalingServer(server: HttpServer): WebSocketServer {
     const room = rooms.get(client.roomId);
     if (!room) return null;
     return room.get(targetId) ?? null;
+  }
+
+  function abortOverLimitTransfer(
+    sender: PeerClient,
+    target: PeerClient,
+    transferId: string | null
+  ): void {
+    const reason = `Relay file size exceeds ${limits.maxRelayFileMb} MB limit.`;
+    if (transferId) {
+      activeTransfers.delete(`${sender.peerId}:${transferId}`);
+    }
+
+    sendJson(target.ws, {
+      type: "relay-abort",
+      fromPeerId: sender.peerId,
+      transferId: transferId ?? undefined,
+      data: { transferId, reason },
+    });
+    sendJson(sender.ws, {
+      type: "relay-abort",
+      transferId: transferId ?? undefined,
+      data: { transferId, reason },
+    });
+    sendJson(sender.ws, {
+      type: "error",
+      message: reason,
+    });
+  }
+
+  function trackRelayChunkBytes(
+    sender: PeerClient,
+    target: PeerClient,
+    transferId: string | null,
+    chunkBytes: number
+  ): boolean {
+    const key = `${sender.peerId}:${transferId ?? "__default__"}`;
+    let state = activeTransfers.get(key);
+    if (!state) {
+      state = {
+        senderId: sender.peerId,
+        targetId: target.peerId,
+        receivedBytes: 0,
+      };
+      activeTransfers.set(key, state);
+    }
+
+    state.receivedBytes += chunkBytes;
+    if (state.receivedBytes > limits.maxRelayFileBytes) {
+      abortOverLimitTransfer(sender, target, transferId);
+      return false;
+    }
+    return true;
   }
 
   function handleJsonMessage(client: PeerClient, rawText: string): void {
@@ -249,72 +415,36 @@ export function attachSignalingServer(server: HttpServer): WebSocketServer {
         return;
       }
 
-      if (msgType === "relay-meta") {
-        const meta = (msg.data && typeof msg.data === "object" ? msg.data : {}) as {
-          transferId?: unknown;
-          size?: unknown;
-        };
-        const transferId = typeof meta.transferId === "string" ? meta.transferId : "";
-        const declaredSize = typeof meta.size === "number" ? meta.size : 0;
+      const transferId = extractTransferId(msg);
 
-        if (maxRelayFileBytes > 0 && declaredSize > maxRelayFileBytes) {
-          const limitMb = Math.round(maxRelayFileBytes / (1024 * 1024));
-          sendJson(client.ws, {
-            type: "relay-error",
-            transferId,
-            code: "RELAY_SIZE_LIMIT",
-            message: `免费中继模式单文件上限为 ${limitMb} MB，请开启局域网 P2P 直连传输大文件`,
-          });
+      if (msgType === "file-request" || msgType === "relay-meta") {
+        const declaredSize = extractDeclaredSize(msg);
+        if (declaredSize !== null && (declaredSize < 0 || declaredSize > limits.maxRelayFileBytes)) {
+          if (msgType === "relay-meta") {
+            abortOverLimitTransfer(client, target, transferId);
+          } else {
+            sendJson(client.ws, {
+              type: "error",
+              message: `File size exceeds ${limits.maxRelayFileMb} MB relay limit.`,
+            });
+          }
           return;
         }
-
-        if (transferId && !activeRelays.has(transferId)) {
-          if (countSenderRelays(client.peerId) >= maxConcurrentRelays) {
-            sendJson(client.ws, {
-              type: "relay-error",
-              transferId,
-              code: "RELAY_CONCURRENCY_LIMIT",
-              message: `同时最多允许 ${maxConcurrentRelays} 个中继传输任务，请等待当前任务完成`,
-            });
-            return;
-          }
-          activeRelays.set(transferId, {
-            senderPeerId: client.peerId,
-            targetPeerId: target.peerId,
-            forwardedBytes: 0,
+        if (msgType === "relay-meta" && transferId) {
+          activeTransfers.set(`${client.peerId}:${transferId}`, {
+            senderId: client.peerId,
+            targetId: target.peerId,
+            receivedBytes: 0,
           });
         }
       } else if (msgType === "relay-chunk") {
-        const transferId = typeof msg.transferId === "string" ? msg.transferId : "";
-        const chunkData = typeof msg.data === "string" ? msg.data : "";
-        const approxBytes = Math.floor((chunkData.length * 3) / 4);
-        const relay = transferId ? activeRelays.get(transferId) : undefined;
-
-        if (relay) {
-          relay.forwardedBytes += approxBytes;
-          if (maxRelayFileBytes > 0 && relay.forwardedBytes > maxRelayFileBytes) {
-            activeRelays.delete(transferId);
-            const limitMb = Math.round(maxRelayFileBytes / (1024 * 1024));
-            sendJson(client.ws, {
-              type: "relay-error",
-              transferId,
-              code: "RELAY_SIZE_LIMIT",
-              message: `中继传输已超出 ${limitMb} MB 上限，已自动中止`,
-            });
-            sendJson(target.ws, {
-              type: "relay-abort",
-              fromPeerId: client.peerId,
-              data: { transferId, reason: "RELAY_SIZE_LIMIT" },
-            });
-            return;
-          }
+        const chunkBytes = estimateChunkBytes(msg, Buffer.byteLength(rawText, "utf8"));
+        if (!trackRelayChunkBytes(client, target, transferId, chunkBytes)) {
+          return;
         }
       } else if (msgType === "relay-complete" || msgType === "relay-abort") {
-        const payload = (msg.data && typeof msg.data === "object" ? msg.data : {}) as {
-          transferId?: unknown;
-        };
-        if (typeof payload.transferId === "string") {
-          activeRelays.delete(payload.transferId);
+        if (transferId) {
+          activeTransfers.delete(`${client.peerId}:${transferId}`);
         }
       }
 
@@ -376,6 +506,12 @@ export function attachSignalingServer(server: HttpServer): WebSocketServer {
       return;
     }
 
+    const payloadSlice = buf.subarray(4 + headerLen);
+    const transferId = extractTransferId(header);
+    if (!trackRelayChunkBytes(client, target, transferId, payloadSlice.length)) {
+      return;
+    }
+
     const outHeader: Record<string, unknown> = { ...header };
     delete outHeader.toPeerId;
     delete outHeader.to;
@@ -385,7 +521,6 @@ export function attachSignalingServer(server: HttpServer): WebSocketServer {
     const lenBuf = Buffer.allocUnsafe(4);
     lenBuf.writeUInt32BE(outHeaderBuf.length, 0);
 
-    const payloadSlice = buf.subarray(4 + headerLen);
     const outFrame = Buffer.concat([lenBuf, outHeaderBuf, payloadSlice]);
 
     if (target.ws.readyState === WebSocket.OPEN) {
@@ -393,14 +528,39 @@ export function attachSignalingServer(server: HttpServer): WebSocketServer {
     }
   }
 
-  wss.on("connection", (ws: WebSocket) => {
+  wss.on("connection", (ws: WebSocket, req: HttpIncomingMessage) => {
+    const ip = getClientIp(req);
+
+    if (clients.size >= limits.maxWsConnections) {
+      sendJson(ws, {
+        type: "error",
+        message: `Server connection limit reached (${limits.maxWsConnections}).`,
+      });
+      ws.close(1013, "Server connection limit reached");
+      return;
+    }
+
+    const currentIpCount = ipConnectionCounts.get(ip) ?? 0;
+    if (currentIpCount >= limits.maxWsPerIp) {
+      sendJson(ws, {
+        type: "error",
+        message: `Too many concurrent connections from your IP (max ${limits.maxWsPerIp}).`,
+      });
+      ws.close(1013, "Too many connections from IP");
+      return;
+    }
+
+    ipConnectionCounts.set(ip, currentIpCount + 1);
+
     const peerId = generatePeerId();
     const client: PeerClient = {
       ws,
+      ip,
       peerId,
       peerName: `Peer-${peerId.slice(0, 4)}`,
       roomId: null,
       isAlive: true,
+      cleanedUp: false,
     };
     clients.set(ws, client);
 
@@ -418,21 +578,18 @@ export function attachSignalingServer(server: HttpServer): WebSocketServer {
     });
 
     ws.on("close", () => {
-      clients.delete(ws);
-      leaveCurrentRoom(client);
+      cleanupClient(client);
     });
 
     ws.on("error", () => {
-      clients.delete(ws);
-      leaveCurrentRoom(client);
+      cleanupClient(client);
     });
   });
 
   const heartbeat = setInterval(() => {
     for (const [ws, client] of clients.entries()) {
       if (!client.isAlive) {
-        clients.delete(ws);
-        leaveCurrentRoom(client);
+        cleanupClient(client);
         ws.terminate();
         continue;
       }
@@ -440,6 +597,7 @@ export function attachSignalingServer(server: HttpServer): WebSocketServer {
       ws.ping();
     }
   }, HEARTBEAT_INTERVAL_MS);
+  heartbeat.unref();
 
   wss.on("error", () => {
     // Underlying HTTP server errors (e.g. EADDRINUSE) are handled in server/index.ts.
@@ -449,5 +607,19 @@ export function attachSignalingServer(server: HttpServer): WebSocketServer {
     clearInterval(heartbeat);
   });
 
-  return wss;
+  return {
+    wss,
+    getStats: () => ({
+      connections: clients.size,
+      rooms: rooms.size,
+      activeRelayTransfers: activeTransfers.size,
+      limits: {
+        maxRelayFileMb: limits.maxRelayFileMb,
+        maxWsConnections: limits.maxWsConnections,
+        maxWsPerIp: limits.maxWsPerIp,
+        maxRoomPeers: limits.maxRoomPeers,
+        maxWsPayloadMb: limits.maxWsPayloadMb,
+      },
+    }),
+  };
 }
