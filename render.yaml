@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: lan-drop
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MAX_RELAY_FILE_BYTES
+        value: "104857600"
+      - key: MAX_CONCURRENT_RELAYS
+        value: "3"

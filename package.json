@@ -1,0 +1,25 @@
+{
+  "name": "lan-drop",
+  "version": "1.0.0",
+  "description": "LAN & Proxy-resilient P2P file drop with WebRTC and WebSocket relay fallback",
+  "private": true,
+  "scripts": {
+    "dev": "tsx watch server/index.ts",
+    "build:server": "tsc",
+    "build:client": "npm --prefix client install && npm --prefix client run build",
+    "build": "npm run build:server && npm run build:client",
+    "start": "node dist/server/index.js",
+    "test": "npx tsc --noEmit"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.14",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

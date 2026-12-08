@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/vite-env.d.ts","./src/components/filetransferpanel.tsx","./src/components/proxytipscard.tsx","./src/components/roompanel.tsx","./src/components/seoguidesection.tsx","./src/components/sponsorcard.tsx","./src/components/transportbadge.tsx","./src/hooks/uselandrop.ts","./src/utils/format.ts"],"version":"5.9.3"}
