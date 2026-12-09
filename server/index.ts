@@ -3,7 +3,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import express, { type Request, type Response } from "express";
-import { attachSignalingServer, getRelayLimits } from "./ws-signaling.js";
+import { getMetricsSnapshot, recordMetricEvent, recordProVerify } from "./metrics.js";
+import { attachSignalingServer, getRelayLimits, verifyProAccessCode } from "./ws-signaling.js";
 
 function resolveClientDistDir(): string {
   const candidates = [
@@ -23,6 +24,7 @@ function resolveClientDistDir(): string {
 export function createAppServer(): { app: express.Express; server: http.Server } {
   const app = express();
   app.disable("x-powered-by");
+  app.use(express.json({ limit: "64kb" }));
 
   const server = http.createServer(app);
   const { getStats } = attachSignalingServer(server);
@@ -32,7 +34,67 @@ export function createAppServer(): { app: express.Express; server: http.Server }
   });
 
   app.get("/api/config", (_req: Request, res: Response) => {
-    res.json(getRelayLimits());
+    const limits = getRelayLimits();
+    res.json({
+      ...limits,
+      paymentUrl: (process.env.PAYMENT_URL || "").trim(),
+      proPriceText: (process.env.PRO_PRICE_TEXT || "¥19 / 月").trim(),
+      proEnabled: Boolean((process.env.PRO_ACCESS_CODES || "").trim()),
+    });
+  });
+
+  app.post("/api/pro/verify", (req: Request, res: Response) => {
+    const result = verifyProAccessCode(req.body?.code);
+    recordProVerify(result.valid);
+    if (!result.configured) {
+      res.status(503).json({
+        valid: false,
+        configured: false,
+        maxRelayFileMb: result.maxRelayFileMb,
+        maxRelayFileBytes: result.maxRelayFileBytes,
+        message: "站长尚未配置 PRO_ACCESS_CODES，当前仅开放免费版额度。",
+      });
+      return;
+    }
+    if (!result.valid) {
+      res.status(401).json({
+        valid: false,
+        configured: true,
+        maxRelayFileMb: result.maxRelayFileMb,
+        maxRelayFileBytes: result.maxRelayFileBytes,
+        message: "激活码无效或已过期。",
+      });
+      return;
+    }
+    res.json({
+      valid: true,
+      configured: true,
+      maxRelayFileMb: result.maxRelayFileMb,
+      maxRelayFileBytes: result.maxRelayFileBytes,
+      message: `已解锁 Pro 高速大文件中继（单文件上限 ${result.maxRelayFileMb} MB）`,
+    });
+  });
+
+  app.post("/api/metrics/event", (req: Request, res: Response) => {
+    const ok = recordMetricEvent(req.body?.event);
+    res.status(ok ? 204 : 400).end();
+  });
+
+  app.get("/api/metrics", (req: Request, res: Response) => {
+    const adminToken = (process.env.ADMIN_TOKEN || "").trim();
+    if (adminToken) {
+      const auth = req.headers.authorization || "";
+      const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+      const queryToken = typeof req.query.token === "string" ? req.query.token.trim() : "";
+      if (bearer !== adminToken && queryToken !== adminToken) {
+        res.status(401).json({ error: "Unauthorized" });
+        return;
+      }
+    }
+    res.json({
+      ...getMetricsSnapshot(),
+      ws: getStats(),
+    });
   });
 
   app.use("/api", (_req: Request, res: Response) => {

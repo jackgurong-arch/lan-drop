@@ -49,6 +49,18 @@ export function useLanDrop() {
   const [autoAccept, setAutoAccept] = useState<boolean>(false);
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
   const [maxRelayFileBytes, setMaxRelayFileBytes] = useState<number>(DEFAULT_MAX_RELAY_FILE_BYTES);
+  const [proMaxRelayFileBytes, setProMaxRelayFileBytes] = useState<number>(500 * 1024 * 1024);
+  const [proCode, setProCode] = useState<string>(() => {
+    try {
+      return localStorage.getItem('lan_drop_pro_code') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [isPro, setIsPro] = useState<boolean>(false);
+  const [paymentUrl, setPaymentUrl] = useState<string>('');
+  const [proPriceText, setProPriceText] = useState<string>('¥19 / 月');
+  const [proEnabled, setProEnabled] = useState<boolean>(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -95,11 +107,34 @@ export function useLanDrop() {
     let cancelled = false;
     fetch('/api/config')
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { maxRelayFileBytes?: unknown } | null) => {
-        if (!cancelled && data && typeof data.maxRelayFileBytes === 'number') {
-          setMaxRelayFileBytes(data.maxRelayFileBytes);
+      .then(
+        (
+          data: {
+            maxRelayFileBytes?: unknown;
+            proMaxRelayFileBytes?: unknown;
+            paymentUrl?: unknown;
+            proPriceText?: unknown;
+            proEnabled?: unknown;
+          } | null
+        ) => {
+          if (cancelled || !data) return;
+          if (typeof data.maxRelayFileBytes === 'number') {
+            setMaxRelayFileBytes(data.maxRelayFileBytes);
+          }
+          if (typeof data.proMaxRelayFileBytes === 'number') {
+            setProMaxRelayFileBytes(data.proMaxRelayFileBytes);
+          }
+          if (typeof data.paymentUrl === 'string') {
+            setPaymentUrl(data.paymentUrl);
+          }
+          if (typeof data.proPriceText === 'string' && data.proPriceText.length > 0) {
+            setProPriceText(data.proPriceText);
+          }
+          if (typeof data.proEnabled === 'boolean') {
+            setProEnabled(data.proEnabled);
+          }
         }
-      })
+      )
       .catch(() => {
         // Ignore config fetch failure and keep default 100 MB limit
       });
@@ -543,7 +578,7 @@ export function useLanDrop() {
 
     ws.onopen = () => {
       setWsConnected(true);
-      ws.send(JSON.stringify({ type: 'join', roomId, peerName }));
+      ws.send(JSON.stringify({ type: 'join', roomId, peerName, proCode: proCode || undefined }));
     };
 
     ws.onclose = () => {
@@ -565,6 +600,10 @@ export function useLanDrop() {
         case 'joined': {
           setMyPeerId(msg.peerId);
           myPeerIdRef.current = msg.peerId;
+          setIsPro(Boolean(msg.isPro));
+          if (typeof msg.maxRelayFileBytes === 'number') {
+            setMaxRelayFileBytes(msg.maxRelayFileBytes);
+          }
           setPeers(msg.peers);
           if (msg.peers.length > 0) {
             const firstPeer = msg.peers[0];
@@ -948,6 +987,59 @@ export function useLanDrop() {
     );
   }, []);
 
+  const trackEvent = useCallback((event: string) => {
+    fetch('/api/metrics/event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event }),
+    }).catch(() => {});
+  }, []);
+
+  const verifyProCode = useCallback(
+    async (codeInput: string): Promise<{ valid: boolean; message: string }> => {
+      const trimmed = codeInput.trim();
+      const res = await fetch('/api/pro/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: trimmed }),
+      });
+      const data = (await res.json()) as {
+        valid?: boolean;
+        maxRelayFileBytes?: number;
+        message?: string;
+      };
+      if (data.valid) {
+        setProCode(trimmed);
+        setIsPro(true);
+        if (typeof data.maxRelayFileBytes === 'number') {
+          setMaxRelayFileBytes(data.maxRelayFileBytes);
+        }
+        try {
+          localStorage.setItem('lan_drop_pro_code', trimmed);
+        } catch {
+          // ignore storage errors
+        }
+        sendWs({ type: 'join', roomId, peerName, proCode: trimmed });
+      }
+      return {
+        valid: Boolean(data.valid),
+        message: data.message || (data.valid ? 'Pro 已激活' : '激活失败'),
+      };
+    },
+    [peerName, roomId, sendWs]
+  );
+
+  const clearProCode = useCallback(() => {
+    setProCode('');
+    setIsPro(false);
+    try {
+      localStorage.removeItem('lan_drop_pro_code');
+    } catch {
+      // ignore
+    }
+    sendWs({ type: 'join', roomId, peerName });
+  }, [peerName, roomId, sendWs]);
+
   return {
     roomId,
     peerName,
@@ -960,6 +1052,12 @@ export function useLanDrop() {
     autoAccept,
     transfers,
     maxRelayFileBytes,
+    proMaxRelayFileBytes,
+    isPro,
+    proCode,
+    paymentUrl,
+    proPriceText,
+    proEnabled,
     setForceRelay,
     setAutoAccept,
     joinRoom,
@@ -968,5 +1066,8 @@ export function useLanDrop() {
     acceptTransfer,
     rejectTransfer,
     clearCompleted,
+    verifyProCode,
+    clearProCode,
+    trackEvent,
   };
 }

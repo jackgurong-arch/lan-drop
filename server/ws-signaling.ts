@@ -1,6 +1,14 @@
 import crypto from "node:crypto";
 import type { IncomingMessage as HttpIncomingMessage, Server as HttpServer } from "node:http";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
+import {
+  recordRelayAbort,
+  recordRelayBytes,
+  recordRelayComplete,
+  recordRelayStart,
+  recordRoomJoin,
+  recordWsConnection,
+} from "./metrics.js";
 
 export interface PeerInfo {
   peerId: string;
@@ -10,6 +18,8 @@ export interface PeerInfo {
 export interface SignalingLimits {
   maxRelayFileMb: number;
   maxRelayFileBytes: number;
+  proMaxRelayFileMb: number;
+  proMaxRelayFileBytes: number;
   maxWsConnections: number;
   maxWsPerIp: number;
   maxRoomPeers: number;
@@ -34,6 +44,7 @@ interface PeerClient extends PeerInfo {
   ws: WebSocket;
   ip: string;
   roomId: string | null;
+  isPro: boolean;
   isAlive: boolean;
   cleanedUp: boolean;
 }
@@ -48,6 +59,7 @@ interface IncomingMessage {
   type?: unknown;
   roomId?: unknown;
   peerName?: unknown;
+  proCode?: unknown;
   toPeerId?: unknown;
   to?: unknown;
   transferId?: unknown;
@@ -80,6 +92,10 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
 
 export function getSignalingLimits(): SignalingLimits {
   const maxRelayFileMb = parsePositiveInt(process.env.MAX_RELAY_FILE_MB, 50);
+  const proMaxRelayFileMb = parsePositiveInt(
+    process.env.PRO_MAX_RELAY_FILE_MB,
+    Math.max(500, maxRelayFileMb)
+  );
   const maxWsConnections = parsePositiveInt(process.env.MAX_WS_CONNECTIONS, 100);
   const maxWsPerIp = parsePositiveInt(process.env.MAX_WS_PER_IP, 10);
   const maxRoomPeers = parsePositiveInt(process.env.MAX_ROOM_PEERS, 20);
@@ -88,6 +104,8 @@ export function getSignalingLimits(): SignalingLimits {
   return {
     maxRelayFileMb,
     maxRelayFileBytes: maxRelayFileMb * 1024 * 1024,
+    proMaxRelayFileMb,
+    proMaxRelayFileBytes: proMaxRelayFileMb * 1024 * 1024,
     maxWsConnections,
     maxWsPerIp,
     maxRoomPeers,
@@ -96,11 +114,42 @@ export function getSignalingLimits(): SignalingLimits {
   };
 }
 
+export function getProAccessCodes(): Set<string> {
+  const raw = process.env.PRO_ACCESS_CODES || "";
+  const codes = raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  return new Set(codes);
+}
+
+export function verifyProAccessCode(rawCode: unknown): {
+  valid: boolean;
+  configured: boolean;
+  maxRelayFileMb: number;
+  maxRelayFileBytes: number;
+} {
+  const limits = getSignalingLimits();
+  const codes = getProAccessCodes();
+  const configured = codes.size > 0;
+  const code = typeof rawCode === "string" ? rawCode.trim() : "";
+  const valid = configured && code.length > 0 && codes.has(code);
+
+  return {
+    valid,
+    configured,
+    maxRelayFileMb: valid ? limits.proMaxRelayFileMb : limits.maxRelayFileMb,
+    maxRelayFileBytes: valid ? limits.proMaxRelayFileBytes : limits.maxRelayFileBytes,
+  };
+}
+
 export function getRelayLimits() {
   const limits = getSignalingLimits();
   return {
     maxRelayFileMb: limits.maxRelayFileMb,
     maxRelayFileBytes: limits.maxRelayFileBytes,
+    proMaxRelayFileMb: limits.proMaxRelayFileMb,
+    proMaxRelayFileBytes: limits.proMaxRelayFileBytes,
     maxWsConnections: limits.maxWsConnections,
     maxWsPerIp: limits.maxWsPerIp,
     maxRoomPeers: limits.maxRoomPeers,
@@ -277,6 +326,9 @@ export function attachSignalingServer(server: HttpServer): {
 
     client.peerName = normalizePeerName(msg.peerName, client.peerId);
     client.roomId = roomId;
+    if (msg.proCode !== undefined) {
+      client.isPro = verifyProAccessCode(msg.proCode).valid;
+    }
 
     if (!room) {
       room = new Map();
@@ -291,11 +343,14 @@ export function attachSignalingServer(server: HttpServer): {
     }
 
     room.set(client.peerId, client);
+    recordRoomJoin();
 
     sendJson(client.ws, {
       type: "joined",
       peerId: client.peerId,
       roomId,
+      isPro: client.isPro,
+      maxRelayFileBytes: client.isPro ? limits.proMaxRelayFileBytes : limits.maxRelayFileBytes,
       peers: existingPeers,
     });
 
@@ -321,12 +376,20 @@ export function attachSignalingServer(server: HttpServer): {
     return room.get(targetId) ?? null;
   }
 
+  function getClientRelayLimit(client: PeerClient): { mb: number; bytes: number } {
+    return client.isPro
+      ? { mb: limits.proMaxRelayFileMb, bytes: limits.proMaxRelayFileBytes }
+      : { mb: limits.maxRelayFileMb, bytes: limits.maxRelayFileBytes };
+  }
+
   function abortOverLimitTransfer(
     sender: PeerClient,
     target: PeerClient,
     transferId: string | null
   ): void {
-    const reason = `Relay file size exceeds ${limits.maxRelayFileMb} MB limit.`;
+    const clientLimit = getClientRelayLimit(sender);
+    const reason = `Relay file size exceeds ${clientLimit.mb} MB limit.`;
+    recordRelayAbort();
     if (transferId) {
       activeTransfers.delete(`${sender.peerId}:${transferId}`);
     }
@@ -366,7 +429,8 @@ export function attachSignalingServer(server: HttpServer): {
     }
 
     state.receivedBytes += chunkBytes;
-    if (state.receivedBytes > limits.maxRelayFileBytes) {
+    recordRelayBytes(chunkBytes);
+    if (state.receivedBytes > getClientRelayLimit(sender).bytes) {
       abortOverLimitTransfer(sender, target, transferId);
       return false;
     }
@@ -419,18 +483,20 @@ export function attachSignalingServer(server: HttpServer): {
 
       if (msgType === "file-request" || msgType === "relay-meta") {
         const declaredSize = extractDeclaredSize(msg);
-        if (declaredSize !== null && (declaredSize < 0 || declaredSize > limits.maxRelayFileBytes)) {
+        const clientLimit = getClientRelayLimit(client);
+        if (declaredSize !== null && (declaredSize < 0 || declaredSize > clientLimit.bytes)) {
           if (msgType === "relay-meta") {
             abortOverLimitTransfer(client, target, transferId);
           } else {
             sendJson(client.ws, {
               type: "error",
-              message: `File size exceeds ${limits.maxRelayFileMb} MB relay limit.`,
+              message: `File size exceeds ${clientLimit.mb} MB relay limit.`,
             });
           }
           return;
         }
         if (msgType === "relay-meta" && transferId) {
+          recordRelayStart();
           activeTransfers.set(`${client.peerId}:${transferId}`, {
             senderId: client.peerId,
             targetId: target.peerId,
@@ -443,6 +509,11 @@ export function attachSignalingServer(server: HttpServer): {
           return;
         }
       } else if (msgType === "relay-complete" || msgType === "relay-abort") {
+        if (msgType === "relay-complete") {
+          recordRelayComplete();
+        } else {
+          recordRelayAbort();
+        }
         if (transferId) {
           activeTransfers.delete(`${client.peerId}:${transferId}`);
         }
@@ -551,6 +622,7 @@ export function attachSignalingServer(server: HttpServer): {
     }
 
     ipConnectionCounts.set(ip, currentIpCount + 1);
+    recordWsConnection();
 
     const peerId = generatePeerId();
     const client: PeerClient = {
@@ -559,6 +631,7 @@ export function attachSignalingServer(server: HttpServer): {
       peerId,
       peerName: `Peer-${peerId.slice(0, 4)}`,
       roomId: null,
+      isPro: false,
       isAlive: true,
       cleanedUp: false,
     };

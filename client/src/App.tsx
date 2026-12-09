@@ -20,6 +20,11 @@ export function App() {
     autoAccept,
     transfers,
     maxRelayFileBytes,
+    proMaxRelayFileBytes,
+    isPro,
+    paymentUrl,
+    proPriceText,
+    proEnabled,
     setForceRelay,
     setAutoAccept,
     joinRoom,
@@ -28,6 +33,9 @@ export function App() {
     acceptTransfer,
     rejectTransfer,
     clearCompleted,
+    verifyProCode,
+    clearProCode,
+    trackEvent,
   } = useLanDrop();
 
   const selectedPeer = peers.find((p) => p.peerId === selectedPeerId) || null;
@@ -77,7 +85,17 @@ export function App() {
             onClearCompleted={clearCompleted}
           />
           <ProxyTipsCard />
-          <SponsorCard />
+          <SponsorCard
+            isPro={isPro}
+            maxRelayFileBytes={maxRelayFileBytes}
+            proMaxRelayFileBytes={proMaxRelayFileBytes}
+            paymentUrl={paymentUrl}
+            proPriceText={proPriceText}
+            proEnabled={proEnabled}
+            onVerifyProCode={verifyProCode}
+            onClearProCode={clearProCode}
+            onTrackEvent={trackEvent}
+          />
           <SeoGuideSection />
         </div>
       </main>

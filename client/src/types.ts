@@ -49,6 +49,8 @@ export type ServerMessage =
       type: 'joined';
       peerId: string;
       roomId: string;
+      isPro?: boolean;
+      maxRelayFileBytes?: number;
       peers: PeerInfo[];
     }
   | {
